@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fingertip pulse</title>
+<link rel="manifest" href="manifest.json">
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; text-align: center; margin: 24px; }
+  #bpm { font-size: 4rem; margin: 16px; }
+  button { font-size: 1.2rem; padding: 12px 24px; }
+  video { width: 120px; }
+  canvas { max-width: 100%; }
+</style>
+</head>
+<body>
+<h1>Fingertip pulse</h1>
+<p>Cover the back camera and flash gently. Hold still for 20 seconds. Not a medical device.</p>
+<button id="start">Start</button>
+<p id="bpm">---</p>
+<p id="msg"></p>
+<video id="video" playsinline muted></video><br>
+<canvas id="graph" width="320" height="100"></canvas>
+<canvas id="small" width="40" height="40" hidden></canvas>
+<script>
+navigator.serviceWorker?.register("sw.js");
+const $ = id => document.getElementById(id);
+const pen = $("small").getContext("2d", { willReadFrequently: true });
+const graph = $("graph").getContext("2d");
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  $("bpm").textContent = "---";
+  let stream;
+  try {
+    // 1. Open the back camera
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    $("video").srcObject = stream;
+    await $("video").play();
+  } catch (e) {
+    $("msg").textContent = "Camera did not open. Use HTTPS and allow camera access.";
+    stream?.getTracks().forEach(t => t.stop());
+    $("start").disabled = false;
+    return;
+  }
+  // Flash on, if this phone allows it
+  stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: true }] })
+    .catch(() => $("msg").textContent = "Flash not available. Use a bright light.");
+
+  let data = [];
+  const begin = performance.now();
+
+  const timer = setInterval(() => {
+    const time = (performance.now() - begin) / 1000;
+    // 2. Average the colour of the frame
+    pen.drawImage($("video"), 0, 0, 40, 40);
+    const p = pen.getImageData(0, 0, 40, 40).data;
+    let red = 0, green = 0;
+    for (let i = 0; i < p.length; i += 4) { red += p[i]; green += p[i + 1]; }
+    red /= 1600; green /= 1600;
+
+    if (red < 60 || red < green * 1.5) {
+      data = [];
+      $("msg").textContent = "Put your fingertip over the camera.";
+    } else {
+      data.push({ time, value: green });
+      $("msg").textContent = "Measuring, hold still.";
+    }
+
+    const wave = clean(data);
+    draw(wave.slice(-150));
+
+    if (time >= 20) {
+      clearInterval(timer);
+      stream.getTracks().forEach(t => t.stop());
+      $("start").disabled = false;
+      const bpm = findBpm(wave);
+      $("bpm").textContent = bpm ? bpm + " BPM" : "---";
+      $("msg").textContent = bpm ? "Done." : "Signal too weak. Try again.";
+    }
+  }, 33);
+};
+
+// 3. Remove slow drift: subtract the average of the nearby readings
+function clean(data) {
+  return data.map((d, i) => {
+    const near = data.slice(Math.max(0, i - 15), i + 16);
+    const average = near.reduce((s, n) => s + n.value, 0) / near.length;
+    return { time: d.time, value: d.value - average };
+  });
+}
+
+// 4. Test every heart rate and keep the one that matches the wave best
+function findBpm(wave) {
+  if (wave.length < 300) return null;
+  const total = wave.reduce((s, d) => s + d.value ** 2, 0);
+  let best = 0, bestScore = 0;
+  for (let bpm = 42; bpm <= 210; bpm++) {
+    let c = 0, s = 0;
+    for (const d of wave) {
+      const angle = 2 * Math.PI * (bpm / 60) * d.time;
+      c += d.value * Math.cos(angle);
+      s += d.value * Math.sin(angle);
+    }
+    const score = 2 * (c * c + s * s) / (wave.length * total);
+    if (score > bestScore) { best = bpm; bestScore = score; }
+  }
+  return bestScore > 0.3 ? best : null;
+}
+
+function draw(wave) {
+  graph.clearRect(0, 0, 320, 100);
+  const biggest = Math.max(0.1, ...wave.map(d => Math.abs(d.value)));
+  graph.strokeStyle = "green";
+  graph.beginPath();
+  wave.forEach((d, i) => graph.lineTo(i * 320 / 150, 50 - d.value / biggest * 45));
+  graph.stroke();
+}
+</script>
+</body>
+</html>
